@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -26,12 +27,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/argoproj-labs/argocd-agent/internal/event"
-	"github.com/argoproj-labs/argocd-agent/internal/logging"
-	"github.com/argoproj-labs/argocd-agent/principal/tracker"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
+
+	"github.com/argoproj-labs/argocd-agent/internal/event"
+	"github.com/argoproj-labs/argocd-agent/internal/logging"
+	"github.com/argoproj-labs/argocd-agent/principal/tracker"
 )
 
 // RedisProxy proxies traffic from principal Argo CD, to either, a) agent Argo CD redis or b) principal Argo CD redis, depending on the type and content of message.
@@ -57,6 +59,20 @@ type RedisProxy struct {
 
 	// listener is the listener for the redis proxy
 	listener net.Listener
+
+	// tlsConfig, if non-nil, enables TLS on the proxy listener
+	tlsConfig *tls.Config
+
+	// upstreamTLSConfig, if non-nil, enables TLS when dialing principal redis
+	upstreamTLSConfig *tls.Config
+}
+
+type RedisProxyConfig struct {
+	ListenAddress                     string
+	PrincipalRedisAddress             string
+	SendSynchronousMessageToAgentFunc sendSynchronousMessageToAgentFuncType
+	TLSConfig                         *tls.Config
+	UpstreamTLSConfig                 *tls.Config
 }
 
 const (
@@ -66,17 +82,35 @@ const (
 // sendSynchronousMessageToAgentFuncType is the function signature used to send a message (and wait for a response) to remote agent via principal's machinery
 type sendSynchronousMessageToAgentFuncType func(agentName string, connectionUUID string, body event.RedisCommandBody) *event.RedisResponseBody
 
-func New(listenAddress string, principalRedisAddress string, sendSyncMessageToAgentFuncParam sendSynchronousMessageToAgentFuncType) *RedisProxy {
-
-	res := &RedisProxy{
-		sendSynchronousMessageToAgentFn: sendSyncMessageToAgentFuncParam,
+func New(c RedisProxyConfig) *RedisProxy {
+	return &RedisProxy{
+		sendSynchronousMessageToAgentFn: c.SendSynchronousMessageToAgentFunc,
 		EventIDTracker:                  tracker.New(),
 		ConnectionIDTracker:             tracker.New(),
-		principalRedisAddress:           principalRedisAddress,
-		listenAddress:                   listenAddress,
+		principalRedisAddress:           c.PrincipalRedisAddress,
+		listenAddress:                   c.ListenAddress,
+		tlsConfig:                       c.TLSConfig,
+		upstreamTLSConfig:               c.UpstreamTLSConfig,
 	}
+}
 
-	return res
+// ProxyOption configures the RedisProxy
+type ProxyOption func(p *RedisProxy) error
+
+// WithTLSListener configures the proxy to accept TLS connections on its listener
+func WithTLSListener(tlsConfig *tls.Config) ProxyOption {
+	return func(p *RedisProxy) error {
+		p.tlsConfig = tlsConfig
+		return nil
+	}
+}
+
+// WithUpstreamTLS configures the proxy to use TLS when connecting to upstream redis
+func WithUpstreamTLS(tlsConfig *tls.Config) ProxyOption {
+	return func(p *RedisProxy) error {
+		p.upstreamTLSConfig = tlsConfig
+		return nil
+	}
 }
 
 // Start listening on redis proxy port, and handling connections
@@ -87,6 +121,12 @@ func (rp *RedisProxy) Start() error {
 		log().WithError(err).Error("error occurred on listening to addr: " + rp.listenAddress)
 		return err
 	}
+
+	// If TLS is configured, wrap the listener
+	if rp.tlsConfig != nil {
+		l = tls.NewListener(l, rp.tlsConfig)
+	}
+
 	rp.listener = l
 
 	// Start server and connection handler
@@ -101,7 +141,11 @@ func (rp *RedisProxy) Start() error {
 		}
 	}()
 
-	log().Infof("Redis proxy started on %s", rp.listenAddress)
+	if rp.tlsConfig != nil {
+		log().Infof("Redis proxy (TLS) started on %s", rp.listenAddress)
+	} else {
+		log().Infof("Redis proxy started on %s", rp.listenAddress)
+	}
 
 	return nil
 }
@@ -125,7 +169,7 @@ func (rp *RedisProxy) handleConnection(fromArgoCDConn net.Conn) {
 	logCtx := log().WithField("function", "redisFxn")
 	logCtx = logCtx.WithField("connUUID", connUUID)
 
-	redisConn, err := establishConnectionToPrincipalRedis(rp.principalRedisAddress, logCtx)
+	redisConn, err := rp.establishConnectionToPrincipalRedis(rp.principalRedisAddress, logCtx)
 	if err != nil {
 		logCtx.WithError(err).Error("unable to connect to principal redis")
 		return
@@ -741,24 +785,21 @@ func (are *argoCDRedisWriterInternal) writeToArgoCDRedisSocket(logCtx *logrus.En
 }
 
 // establishConnectionToPrincipalRedis establishes a simple TCP-IP socket connection to principal's redis. (That is, we don't use go-redis client)
-func establishConnectionToPrincipalRedis(principalRedisAddress string, logCtx *logrus.Entry) (*net.TCPConn, error) {
-
-	var redisConn *net.TCPConn
-
-	addr, err := net.ResolveTCPAddr("tcp", principalRedisAddress)
-	if err != nil {
-		logCtx.WithError(err).WithField("redisAddress", principalRedisAddress).Error("Resolution error")
-		return nil, fmt.Errorf("unable to resolve address: %w", err)
+func (rp *RedisProxy) establishConnectionToPrincipalRedis(principalRedisAddress string, logCtx *logrus.Entry) (net.Conn, error) {
+	if rp.upstreamTLSConfig != nil {
+		c, err := tls.Dial("tcp", principalRedisAddress, rp.upstreamTLSConfig)
+		if err != nil {
+			logCtx.WithError(err).WithField("redisAddress", principalRedisAddress).Error("TLS connection error")
+			return nil, fmt.Errorf("unable to connect to redis (TLS) '%s': %w", principalRedisAddress, err)
+		}
+		return c, nil
 	}
-
-	// Dial the resolved address
-	redisConn, err = net.DialTCP("tcp", nil, addr)
+	c, err := net.Dial("tcp", principalRedisAddress)
 	if err != nil {
 		logCtx.WithError(err).WithField("redisAddress", principalRedisAddress).Error("Connection error")
 		return nil, fmt.Errorf("unable to connect to redis '%s': %w", principalRedisAddress, err)
 	}
-
-	return redisConn, nil
+	return c, nil
 }
 
 // Extract agent name from the key field of 'get' or 'subscribe' redis commands

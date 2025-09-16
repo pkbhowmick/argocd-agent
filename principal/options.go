@@ -74,6 +74,11 @@ type ServerOptions struct {
 	redisAddress           string
 	redisCompressionType   cacheutil.RedisCompressionType
 	healthzPort            int
+
+	// redisProxyTLSConfig is the TLS config for the local redis proxy listener (nil for plaintext)
+	redisProxyTLSConfig *tls.Config
+	// redisUpstreamTLSConfig is the TLS config when dialing upstream redis (nil for plaintext)
+	redisUpstreamTLSConfig *tls.Config
 }
 
 type ServerOption func(o *Server) error
@@ -456,5 +461,21 @@ func WithHealthzPort(port int) ServerOption {
 		} else {
 			return fmt.Errorf("invalid port: %d", port)
 		}
+	}
+}
+
+// WithRedisProxyTLS configures TLS for the Redis proxy listener
+func WithRedisProxyTLS(tlsConfig *tls.Config) ServerOption {
+	return func(o *Server) error {
+		o.options.redisProxyTLSConfig = tlsConfig
+		return nil
+	}
+}
+
+// WithRedisUpstreamTLS configures TLS for upstream connections from the Redis proxy to argocd-redis
+func WithRedisUpstreamTLS(tlsConfig *tls.Config) ServerOption {
+	return func(o *Server) error {
+		o.options.redisUpstreamTLSConfig = tlsConfig
+		return nil
 	}
 }

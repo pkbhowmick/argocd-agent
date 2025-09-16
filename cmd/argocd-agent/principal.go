@@ -20,10 +20,15 @@ import (
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"time"
+
+	cacheutil "github.com/argoproj/argo-cd/v3/util/cache"
+	"github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
 
 	"github.com/argoproj-labs/argocd-agent/cmd/cmdutil"
 	"github.com/argoproj-labs/argocd-agent/internal/auth"
@@ -35,10 +40,6 @@ import (
 	"github.com/argoproj-labs/argocd-agent/internal/labels"
 	"github.com/argoproj-labs/argocd-agent/internal/tlsutil"
 	"github.com/argoproj-labs/argocd-agent/principal"
-	cacheutil "github.com/argoproj/argo-cd/v3/util/cache"
-
-	"github.com/sirupsen/logrus"
-	"github.com/spf13/cobra"
 )
 
 // NewPrincipalRunCommand returns a new principal run command.
@@ -84,6 +85,7 @@ func NewPrincipalRunCommand() *cobra.Command {
 
 		redisAddress         string
 		redisCompressionType string
+		redisProxyCertDir    string
 		healthzPort          int
 	)
 	var command = &cobra.Command{
@@ -243,6 +245,24 @@ func NewPrincipalRunCommand() *cobra.Command {
 			opts = append(opts, principal.WithWebSocket(enableWebSocket))
 			opts = append(opts, principal.WithKeepAliveMinimumInterval(keepAliveMinimumInterval))
 			opts = append(opts, principal.WithRedis(redisAddress, redisCompressionType))
+
+			// Configure Redis proxy TLS (listener cert/key and upstream CA)
+			if redisProxyCertDir != "" {
+				certPath := filepath.Join(redisProxyCertDir, "tls.crt")
+				keyPath := filepath.Join(redisProxyCertDir, "tls.key")
+				proxyCert, err := tlsutil.TLSCertFromFile(certPath, keyPath, false)
+				if err != nil {
+					cmdutil.Fatal("error reading redis proxy TLS cert/key: %v", err)
+				}
+				opts = append(opts, principal.WithRedisProxyTLS(&tls.Config{Certificates: []tls.Certificate{proxyCert}}))
+
+				caPath := filepath.Join(redisProxyCertDir, "ca.crt")
+				pool, err := tlsutil.X509CertPoolFromFile(caPath)
+				if err != nil {
+					cmdutil.Fatal("error reading redis proxy upstream CA: %v", err)
+				}
+				opts = append(opts, principal.WithRedisUpstreamTLS(&tls.Config{RootCAs: pool}))
+			}
 			opts = append(opts, principal.WithHealthzPort(healthzPort))
 
 			s, err := principal.NewServer(ctx, kubeConfig, namespace, opts...)
@@ -370,6 +390,11 @@ func NewPrincipalRunCommand() *cobra.Command {
 	command.Flags().IntVar(&healthzPort, "healthz-port",
 		env.NumWithDefault("ARGOCD_PRINCIPAL_HEALTH_CHECK_PORT", cmdutil.ValidPort, 8003),
 		"Port the health check server will listen on")
+
+	// Redis proxy TLS flags
+	command.Flags().StringVar(&redisProxyCertDir, "redis-proxy-cert-dir",
+		env.StringWithDefault("ARGOCD_PRINCIPAL_REDIS_PROXY_TLS_CERT_DIR", nil, ""),
+		"Path to redis proxy listener TLS certificate (enables TLS listener if set)")
 
 	command.Flags().StringVar(&kubeConfig, "kubeconfig", "", "Path to a kubeconfig file to use")
 	command.Flags().StringVar(&kubeContext, "kubecontext", "", "Override the default kube context")
