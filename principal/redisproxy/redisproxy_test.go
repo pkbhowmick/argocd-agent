@@ -16,14 +16,23 @@ package redisproxy
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
+	"net"
 	"testing"
+	"time"
 
-	"github.com/argoproj-labs/argocd-agent/internal/event"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+
+	"github.com/argoproj-labs/argocd-agent/internal/event"
 )
 
 func Test_extractAgentNameFromRedisCommandKey(t *testing.T) {
@@ -421,4 +430,123 @@ func Test_handleAgentSubscribe(t *testing.T) {
 		require.True(t, connState.pingRoutineStarted[agentName])
 	})
 
+}
+
+// generateSelfSignedCert generates a self-signed TLS certificate for 127.0.0.1
+// and returns a tls.Certificate and the parsed x509 certificate.
+func generateSelfSignedCert(t *testing.T) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	keypair := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+		Leaf:        cert,
+	}
+	return keypair, cert
+}
+
+func Test_RedisProxy_Start_WithTLSListener(t *testing.T) {
+	// Upstream dummy TCP listener
+	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer upstreamLn.Close()
+	go func() {
+		// Accept and close connections to satisfy proxy dial
+		for {
+			c, err := upstreamLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Self-signed server cert for proxy listener
+	keypair, cert := generateSelfSignedCert(t)
+
+	rp := New(RedisProxyConfig{
+		ListenAddress:         "127.0.0.1:0",
+		PrincipalRedisAddress: upstreamLn.Addr().String(),
+		SendSynchronousMessageToAgentFunc: func(agentName string, connectionUUID string, body event.RedisCommandBody) *event.RedisResponseBody {
+			return nil
+		},
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{keypair}},
+	})
+
+	require.NoError(t, rp.Start())
+	defer func() { _ = rp.Stop() }()
+
+	// Build client config trusting the self-signed cert
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	clientTLS := &tls.Config{
+		RootCAs:    pool,
+		ServerName: "127.0.0.1",
+	}
+
+	// Connect to proxy listener using TLS
+	addr := rp.listener.Addr().String()
+	conn, err := tls.Dial("tcp", addr, clientTLS)
+	require.NoError(t, err)
+	_ = conn.Close()
+}
+
+func Test_establishConnectionToPrincipalRedis_WithTLS(t *testing.T) {
+	// Start a TLS upstream server
+	keypair, cert := generateSelfSignedCert(t)
+	srvTLS := &tls.Config{Certificates: []tls.Certificate{keypair}}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Accept one connection, perform handshake, then close shortly after
+		c, err := ln.Accept()
+		if err == nil {
+			if sc, ok := c.(*tls.Conn); ok {
+				_ = sc.SetDeadline(time.Now().Add(2 * time.Second))
+				_ = sc.Handshake()
+			}
+			_ = c.Close()
+		}
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	upTLS := &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}
+
+	rp := &RedisProxy{upstreamTLSConfig: upTLS}
+	logEntry := log()
+	conn, err := rp.establishConnectionToPrincipalRedis(ln.Addr().String(), logEntry)
+	require.NoError(t, err)
+	require.IsType(t, &tls.Conn{}, conn)
+	_ = conn.Close()
+	<-done
+
+	// Also verify that without TLS config we get a non-TLS connection type
+	rp2 := &RedisProxy{}
+	plainConn, err := rp2.establishConnectionToPrincipalRedis(ln.Addr().String(), logEntry)
+	require.NoError(t, err)
+	require.NotNil(t, plainConn)
+	_, isTLS := plainConn.(*tls.Conn)
+	require.False(t, isTLS)
+	_ = plainConn.Close()
 }
