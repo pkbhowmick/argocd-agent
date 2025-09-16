@@ -31,10 +31,11 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/argoproj-labs/argocd-agent/internal/auth"
-	"github.com/argoproj-labs/argocd-agent/internal/tlsutil"
 	cacheutil "github.com/argoproj/argo-cd/v3/util/cache"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/argoproj-labs/argocd-agent/internal/auth"
+	"github.com/argoproj-labs/argocd-agent/internal/tlsutil"
 )
 
 // supportedTLSVersion is a list of TLS versions we support

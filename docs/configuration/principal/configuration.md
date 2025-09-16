@@ -348,6 +348,23 @@ The recommended approach for production deployments is to use ConfigMap entries 
 - **Example**: `"argocd-redis:6379"`
 
 #### Redis Compression Type
+#### Redis Proxy TLS (listener and upstream)
+- **Command Line Flag**: `--redis-proxy-cert-dir`
+- **Environment Variable**: `ARGOCD_PRINCIPAL_REDIS_PROXY_TLS_CERT_DIR`
+- **Description**: Enables TLS for the Redis proxy listener and configures upstream TLS when a CA is present. The directory should contain:
+  - `tls.crt`: Certificate for the proxy listener
+  - `tls.key`: Private key for the proxy listener
+  - `ca.crt` (optional): CA certificate used to validate the upstream `argocd-redis` server
+- **Listener Behavior**: If `tls.crt` and `tls.key` are present, Argo CD components must connect to the Redis proxy using TLS.
+- **Upstream Behavior**: If `ca.crt` is present, the proxy will use TLS when connecting to the upstream Redis and validate its certificate against `ca.crt`. The TLS ServerName will default to the host part of `--redis-server-address`.
+
+Example (when mounting a Kubernetes TLS secret and a CA secret to the same directory):
+```bash
+argocd-agent principal \
+  --redis-server-address=argocd-redis:6379 \
+  --redis-proxy-cert-dir=/certs
+```
+
 - **Command Line Flag**: `--redis-compression-type`
 - **Environment Variable**: `ARGOCD_PRINCIPAL_REDIS_COMPRESSION_TYPE`
 - **ConfigMap Entry**: *(Not available in ConfigMap)*

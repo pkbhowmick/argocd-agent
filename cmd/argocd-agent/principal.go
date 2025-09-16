@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"path/filepath"
@@ -261,7 +262,11 @@ func NewPrincipalRunCommand() *cobra.Command {
 				if err != nil {
 					cmdutil.Fatal("error reading redis proxy upstream CA: %v", err)
 				}
-				opts = append(opts, principal.WithRedisUpstreamTLS(&tls.Config{RootCAs: pool}))
+				upTLS := &tls.Config{RootCAs: pool}
+				if host, _, err := net.SplitHostPort(redisAddress); err == nil && host != "" {
+					upTLS.ServerName = host
+				}
+				opts = append(opts, principal.WithRedisUpstreamTLS(upTLS))
 			}
 			opts = append(opts, principal.WithHealthzPort(healthzPort))
 
